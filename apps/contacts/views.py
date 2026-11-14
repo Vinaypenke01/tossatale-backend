@@ -1,148 +1,119 @@
 """
 apps/contacts/views.py — Contact Form Views and Admin Management per §21
 """
-from rest_framework.views import APIView
-from rest_framework.permissions import IsAuthenticated, AllowAny
-from rest_framework.throttling import ScopedRateThrottle
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
-from django.core.cache import cache
 from django.utils import timezone
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
 
-from common.permissions import IsAdmin
-from common.responses import success_response, created_response
+from apps.contacts.models import ContactMessage
+from apps.contacts.serializers import ContactMessageSerializer, PublicContactSubmissionSerializer
+from apps.contacts.services import ContactService
+from common.constants import ContactStatus
 from common.exceptions import ServiceValidationError
 from common.pagination import StandardResultsSetPagination
-from apps.contacts.models import ContactMessage
+from common.permissions import IsAdmin
+from common.responses import created_response, success_response
 
 
 class PublicContactFormView(APIView):
+    """
+    Public endpoint for contact form submissions with integrated multi-layered
+    anti-spam analysis (honeypots, submission duration, token entropy).
+    """
     permission_classes = [AllowAny]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "contact_submit"
 
     def post(self, request):
-        ip = request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip() or request.META.get("REMOTE_ADDR", "unknown")
-        cache_key = f"contact_rate_{ip}"
-        submissions = cache.get(cache_key, 0)
-
-        if submissions >= 3:
-            raise ServiceValidationError("Maximum submission limit reached (3 per hour). Please try again later.")
-
-        name = request.data.get("name", "").strip()
-        email = request.data.get("email", "").strip()
-        subject = request.data.get("subject", "").strip()
-        message = request.data.get("message", "").strip()
-
-        if not name or not email or not message:
-            raise ServiceValidationError("Name, email, and message are required.")
-
-        msg = ContactMessage.objects.create(
-            name=name,
-            email=email,
-            subject=subject or "General Inquiry",
-            message=message,
-            ip_address=ip,
-            status="NEW",
+        raw_ip = (
+            request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+            or request.META.get("REMOTE_ADDR", "unknown")
         )
+        ip = str(raw_ip) if raw_ip else "unknown"
 
-        # Update rate count in Redis with 1-hour expiration (3600 seconds)
-        cache.set(cache_key, submissions + 1, 3600)
+        serializer = PublicContactSubmissionSerializer(data=request.data)
+        if not serializer.is_valid():
+            first_err = next(iter(serializer.errors.values()))
+            err_msg = first_err[0] if isinstance(first_err, list) and first_err else str(first_err)
+            raise ServiceValidationError(err_msg)
 
-        # Dispatch emails via Resend
-        try:
-            from django.conf import settings
-            from common.services.email_service import EmailService
-
-            # 1. Send confirmation email to visitor
-            EmailService.send_contact_confirmation_email(
-                to_email=email,
-                sender_name=name,
-                inquiry_type=subject or "General Inquiry",
-            )
-
-            # 2. Query registered admin emails from database and settings
-            from apps.accounts.models import User
-
-            admin_qs = User.objects.filter(is_active=True).exclude(email="")
-            admin_emails = list(
-                admin_qs.filter(role="ADMIN").values_list("email", flat=True)
-            ) + list(
-                admin_qs.filter(is_superuser=True).values_list("email", flat=True)
-            ) + list(
-                admin_qs.filter(is_staff=True).values_list("email", flat=True)
-            )
-
-            default_admin = getattr(settings, "CONTACT_ADMIN_EMAIL", getattr(settings, "DEFAULT_FROM_EMAIL", "hello@tossatale.com"))
-            if default_admin and default_admin not in admin_emails:
-                admin_emails.append(default_admin)
-
-            for target_admin_email in set(admin_emails):
-                EmailService.send_contact_admin_notification_email(
-                    to_email=target_admin_email,
-                    sender_name=name,
-                    sender_email=email,
-                    subject_line=subject or "General Inquiry",
-                    message_body=message,
-                )
-        except Exception as exc:
-            import logging
-            logging.getLogger("apps.contacts").warning("Failed to send contact emails: %s", exc)
+        msg, _ = ContactService.handle_submission(
+            data=serializer.validated_data,
+            ip=ip,
+        )
 
         return created_response(
             data={"id": str(msg.id)},
-            message="Thank you for contacting Tossatale! We will get back to you shortly."
+            message="Thank you for contacting Tossatale! We will get back to you shortly.",
         )
 
 
 class AdminContactMessageListView(APIView):
+    """
+    Admin view to inspect, filter, and triage contact messages.
+    """
     permission_classes = [IsAuthenticated, IsAdmin]
     pagination_class = StandardResultsSetPagination
 
     def get(self, request):
-        queryset = ContactMessage.objects.all()
-        status_param = request.query_params.get("status")
-        if status_param:
-            queryset = queryset.filter(status=status_param.upper())
+        queryset = ContactMessage.objects.all().order_by("-created_at")
+
+        raw_status = request.query_params.get("status")
+        if raw_status:
+            status_param = str(raw_status).strip().upper()
+            if status_param and status_param != "ALL":
+                queryset = queryset.filter(status=status_param)
+
+        raw_search = request.query_params.get("search")
+        if raw_search:
+            search_param = str(raw_search).strip()
+            if search_param:
+                search_q = Q(
+                    Q(name__icontains=search_param),
+                    Q(email__icontains=search_param),
+                    Q(subject__icontains=search_param),
+                    _connector=Q.OR,
+                )
+                queryset = queryset.filter(search_q)
 
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(queryset, request)
         if page is not None:
-            data = [
-                {
-                    "id": str(m.id),
-                    "name": m.name,
-                    "email": m.email,
-                    "subject": m.subject,
-                    "message": m.message,
-                    "status": m.status,
-                    "created_at": m.created_at,
-                }
-                for m in page
-            ]
-            return paginator.get_paginated_response(data)
+            serializer = ContactMessageSerializer(page, many=True)
+            return paginator.get_paginated_response(serializer.data)
 
-        data = [
-            {
-                "id": str(m.id),
-                "name": m.name,
-                "email": m.email,
-                "subject": m.subject,
-                "message": m.message,
-                "status": m.status,
-                "created_at": m.created_at,
-            }
-            for m in queryset
-        ]
-        return success_response(data=data)
+        serializer = ContactMessageSerializer(queryset, many=True)
+        return success_response(data=serializer.data)
 
 
 class AdminContactMessageResolveView(APIView):
+    """
+    Admin action to mark a contact message as RESOLVED, SPAM, or update notes.
+    """
     permission_classes = [IsAuthenticated, IsAdmin]
 
     def post(self, request, pk):
         msg = get_object_or_404(ContactMessage, pk=pk)
-        msg.status = "RESOLVED"
-        msg.resolved_by = request.user
-        msg.resolved_at = timezone.now()
+        raw_action = request.data.get("action") if isinstance(request.data, dict) else None
+        action = str(raw_action or "RESOLVE").strip().upper()
+
+        if action == "SPAM":
+            msg.status = ContactStatus.SPAM
+        elif action in [ContactStatus.NEW, ContactStatus.IN_PROGRESS]:
+            msg.status = action
+            msg.resolved_by = None
+            msg.resolved_at = None
+        else:
+            msg.status = ContactStatus.RESOLVED
+            if request.user and request.user.is_authenticated:
+                msg.resolved_by = request.user
+            msg.resolved_at = timezone.now()
+
+        if isinstance(request.data, dict) and "admin_notes" in request.data:
+            msg.admin_notes = str(request.data.get("admin_notes") or "").strip()
+
         msg.save()
-        return success_response(message="Contact message marked as RESOLVED.")
+        return success_response(message=f"Contact message marked as {msg.status}.")
