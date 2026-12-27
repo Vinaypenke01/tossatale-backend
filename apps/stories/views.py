@@ -675,6 +675,33 @@ class WriterChapterSubmitView(APIView):
         )
 
 
+class WriterSeriesBulkSubmitView(APIView):
+    permission_classes = [IsAuthenticated, IsAdminOrWriter]
+
+    def post(self, request, pk):
+        story = _get_story_for_writer_or_admin(pk, request.user)
+        chapter_ids = request.data.get("chapter_ids") if isinstance(request.data, dict) else None
+        submitted_chapters = ChapterService.submit_all_chapters(
+            story,
+            request.user,
+            chapter_ids=chapter_ids,
+        )
+        is_admin = (
+            getattr(request.user, "role", "") == "ADMIN"
+            or getattr(request.user, "is_staff", False)
+            or getattr(request.user, "is_superuser", False)
+        )
+        count = len(submitted_chapters)
+        action_word = "published live" if is_admin else "submitted for editorial review"
+        return success_response(
+            data={
+                "submitted_count": count,
+                "chapters": StoryChapterSerializer(submitted_chapters, many=True).data,
+            },
+            message=f"{count} {'chapter' if count == 1 else 'chapters'} {action_word}.",
+        )
+
+
 class AdminApproveChapterView(APIView):
     permission_classes = [IsAuthenticated, IsAdmin]
 

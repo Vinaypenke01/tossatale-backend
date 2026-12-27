@@ -910,6 +910,82 @@ class ChapterService:
         return chapter
 
     @classmethod
+    def submit_all_chapters(cls, story, user, chapter_ids: list | None = None) -> list:
+        """
+        Atomically validates and submits (or publishes for admins) all draft/rejected
+        chapters of a series in one click, sending a single consolidated notification.
+        """
+        is_admin = (
+            getattr(user, "role", "") == "ADMIN"
+            or getattr(user, "is_staff", False)
+            or getattr(user, "is_superuser", False)
+        )
+        if (not story.writer or story.writer.user != user) and not is_admin:
+            raise PermissionDeniedError("You do not have permission to submit chapters for this series.")
+
+        cls.normalize_chapter_orders(story)
+        qs = story.chapters.all().order_by("order", "created_at")
+        if chapter_ids is not None:
+            if not isinstance(chapter_ids, list) or not chapter_ids:
+                raise ServiceValidationError("chapter_ids must be a non-empty list when provided.")
+            qs = qs.filter(id__in=chapter_ids)
+        else:
+            qs = qs.filter(status__in=[StoryStatus.DRAFT, StoryStatus.REJECTED])
+
+        eligible_chapters = list(qs)
+        if not eligible_chapters:
+            raise ServiceValidationError("No draft or revision chapters are available to submit.")
+
+        # Validate every chapter before mutating anything
+        incomplete = []
+        for ch in eligible_chapters:
+            if not ch.content or len(ch.content.strip()) < 20:
+                label = f"Chapter {ch.order}" + (f" ({ch.title})" if ch.title else "")
+                incomplete.append(label)
+        if incomplete:
+            raise ServiceValidationError(
+                f"Each chapter must have at least 20 characters before submitting. Incomplete: {', '.join(incomplete)}."
+            )
+
+        for ch in eligible_chapters:
+            ModerationService.check_content(f"{ch.title} {ch.content}")
+
+        now = timezone.now()
+        with transaction.atomic():  # type: ignore[attr-defined]
+            if is_admin:
+                for ch in eligible_chapters:
+                    ch.status = StoryStatus.PUBLISHED
+                    if not ch.published_at:
+                        ch.published_at = now
+                    ch.save(update_fields=["status", "published_at", "updated_at"])
+
+                if story.status != StoryStatus.PUBLISHED:
+                    story.status = StoryStatus.PUBLISHED
+                    if not story.published_at:
+                        story.published_at = now
+                    story.save(update_fields=["status", "published_at", "updated_at"])
+            else:
+                for ch in eligible_chapters:
+                    ch.status = StoryStatus.PENDING_REVIEW
+                    ch.save(update_fields=["status", "updated_at"])
+
+                if story.status in [StoryStatus.DRAFT, StoryStatus.REJECTED]:
+                    story.status = StoryStatus.PENDING_REVIEW
+                    story.submitted_at = now
+                    story.save(update_fields=["status", "submitted_at", "updated_at"])
+
+        cls.recalculate_story_metrics(story)
+
+        if not is_admin:
+            try:
+                from apps.notifications.tasks import send_story_submission_email
+                send_story_submission_email(str(story.id))
+            except Exception:
+                pass
+
+        return eligible_chapters
+
+    @classmethod
     def approve_chapter(cls, chapter, admin) -> StoryChapter:
         """Approves a chapter in editorial review."""
         now = timezone.now()

@@ -11,6 +11,7 @@ from django.utils import timezone
 from common.permissions import IsAdmin
 from common.responses import success_response, created_response, no_content_response
 from common.pagination import StandardResultsSetPagination
+from common.services.media_service import MediaService
 from apps.videos.models import Video
 from apps.categories.models import Category
 from apps.videos.serializers import VideoSerializer, VideoCreateUpdateSerializer
@@ -90,6 +91,13 @@ class AdminVideoListCreateView(APIView):
                 except (ValueError, TypeError):
                     pass
 
+        raw_cover = data.get("cover_image", "")
+        processed_cover = (
+            MediaService.upload_image(raw_cover, folder="videos").get("url", raw_cover)
+            if raw_cover and raw_cover.startswith("data:")
+            else raw_cover
+        )
+
         video = Video.objects.create(
             created_by=request.user,
             title=data["title"],
@@ -103,7 +111,7 @@ class AdminVideoListCreateView(APIView):
             category_name=data.get("category_name", "Film"),
             duration=data.get("duration", 0),
             thumbnail_url=data.get("thumbnail_url", ""),
-            cover_image=data.get("cover_image", ""),
+            cover_image=processed_cover,
             is_upcoming=data.get("is_upcoming", False),
             is_featured=data.get("is_featured", False),
             is_active=True,
@@ -142,9 +150,17 @@ class AdminVideoDetailView(APIView):
 
         for field in ["title", "youtube_url", "description", "editorial_note", "director",
                       "expected_release", "status", "category_name", "duration",
-                      "thumbnail_url", "cover_image", "is_upcoming", "is_featured"]:
+                      "thumbnail_url", "is_upcoming", "is_featured"]:
             if field in data:
                 setattr(video, field, data[field])
+
+        if "cover_image" in data:
+            raw_cover = data.get("cover_image", "")
+            video.cover_image = (
+                MediaService.upload_image(raw_cover, folder="videos").get("url", raw_cover)
+                if raw_cover and raw_cover.startswith("data:")
+                else raw_cover
+            )
 
         if "category_id" in data and data["category_id"]:
             cat_id = data["category_id"]
