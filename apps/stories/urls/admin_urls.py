@@ -21,6 +21,7 @@ from apps.stories.views import (
     AdminApproveChapterView,
     AdminPublishChapterView,
     AdminRejectChapterView,
+    WriterSeriesBulkSubmitView,
 )
 
 urlpatterns = [
@@ -38,6 +39,7 @@ urlpatterns = [
     path("<str:pk>/series-status/", WriterSeriesStatusToggleView.as_view(), name="admin-story-series-status"),
     path("<str:pk>/chapters/", WriterChapterListCreateView.as_view(), name="admin-chapter-list-create"),
     path("<str:pk>/chapters/reorder/", WriterChapterReorderView.as_view(), name="admin-chapter-reorder"),
+    path("<str:pk>/chapters/submit-all/", WriterSeriesBulkSubmitView.as_view(), name="admin-chapter-submit-all"),
     path("<str:pk>/chapters/<str:chapter_pk>/", WriterChapterDetailView.as_view(), name="admin-chapter-detail"),
     path("<str:pk>/chapters/<str:chapter_pk>/approve/", AdminApproveChapterView.as_view(), name="admin-chapter-approve"),
     path("<str:pk>/chapters/<str:chapter_pk>/publish/", AdminPublishChapterView.as_view(), name="admin-chapter-publish"),
